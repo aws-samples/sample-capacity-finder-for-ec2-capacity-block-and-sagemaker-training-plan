@@ -30,3 +30,6 @@ dist/
 # AWS credentials & keys
 *.pem
 .aws/
+# Local notes (not for the repo)
+kiro.md
+presentation.html

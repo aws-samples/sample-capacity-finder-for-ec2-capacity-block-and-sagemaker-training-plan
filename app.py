@@ -1,9 +1,11 @@
 import streamlit as st
 import boto3
+from botocore.config import Config
 import pandas as pd
 import concurrent.futures
 import inspect
 import re
+import time
 from datetime import datetime, timedelta
 
 # ----------------- Config -----------------
@@ -39,6 +41,7 @@ st.markdown("""
 
 # ----------------- Constants -----------------
 INSTANCE_TYPES = [
+    "p7-rubin.48xlarge",
     "p6-b200.48xlarge", "p6-b300.48xlarge",
     "p5.4xlarge","p5.48xlarge","p5e.48xlarge","p5en.48xlarge",
     "p4d.24xlarge","p4de.24xlarge",
@@ -76,6 +79,7 @@ SAGEMAKER_TARGET_RESOURCES = {
 }
 
 MAX_WORKERS = 8
+BOTO_CONFIG = Config(retries={"max_attempts": 8, "mode": "adaptive"})
 
 # ----------------- Helpers -----------------
 def log_msg(msg, region=None, instance_type=None):
@@ -133,6 +137,8 @@ def get_az_zone_id(az_name):
 
 def parse_error(full_error):
     """Turn a raw AWS error string into a short, friendly message"""
+    if "CapacityBlockDescribeLimitExceeded" in full_error:
+        return "Account service limits don't allow Capacity Block search for this instance type"
     if "AuthFailure" in full_error:
         return "Authentication failure — validate credentials and check the region is enabled"
     if "UnknownOperationException" in full_error and "not supported in the called region" in full_error:
@@ -151,6 +157,9 @@ def parse_error(full_error):
             if match:
                 return f"'{match.group(1)}' is not supported in this region"
     if "InvalidParameterValue" in full_error:
+        match = re.search(r"(?:must be before|must not be later than) (.+? UTC \d{4})", full_error)
+        if ("start date is not valid" in full_error or "end date is not valid" in full_error) and match:
+            return f"Outside this account's search window (latest allowed: {match.group(1)})"
         if "start date is not valid" in full_error:
             return "Start date is not valid"
         if "duration is not valid" in full_error:
@@ -214,10 +223,29 @@ selected_target_resource = st.sidebar.selectbox("SageMaker Target Resource", lis
 if use_end_date and start_date > end_date:
     st.sidebar.error("Start date must be before end date.")
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_search_window():
+    """AWS limits how far ahead each account can search. Ask for a far-future date and read the limits from the errors."""
+    ec2, far, window = boto3.client("ec2", region_name="us-east-1"), datetime.today() + timedelta(days=400), {}
+    for key, param, pattern in (("start", "StartDateRange", r"must be before (.+? UTC \d{4})"),
+                                ("end", "EndDateRange", r"must not be later than (.+? UTC \d{4})")):
+        try:
+            ec2.describe_capacity_block_offerings(InstanceType="p5.48xlarge", InstanceCount=1, CapacityDurationHours=24, **{param: far})
+        except Exception as e:
+            match = re.search(pattern, str(e))
+            if match:
+                window[key] = match.group(1)
+    return window
+
+search_window = get_search_window()
+if search_window:
+    st.sidebar.info(f"EC2 search window for this account: start before **{search_window.get('start', '?')}**, "
+                    f"end by **{search_window.get('end', '?')}**")
+
 # ----------------- AWS EC2 Scan -----------------
 def scan_region(region, itype, count, duration, fallback=False):
     try:
-        ec2 = boto3.client("ec2", region_name=region)
+        ec2 = boto3.client("ec2", region_name=region, config=BOTO_CONFIG)
         params = {
             "InstanceType": itype,
             "InstanceCount": int(count),
@@ -232,6 +260,9 @@ def scan_region(region, itype, count, duration, fallback=False):
 
         resp = ec2.describe_capacity_block_offerings(**params)
         offerings = resp.get("CapacityBlockOfferings", [])
+        while resp.get("NextToken"):
+            resp = ec2.describe_capacity_block_offerings(**params, NextToken=resp["NextToken"])
+            offerings += resp.get("CapacityBlockOfferings", [])
         log_msg(f"EC2 offerings={len(offerings)}", region, itype)
         results = []
         for o in offerings:
@@ -284,7 +315,7 @@ def scan_region(region, itype, count, duration, fallback=False):
 # ----------------- SageMaker Scan -----------------
 def scan_sagemaker_region(region, itype, count, duration):
     try:
-        sm = boto3.client("sagemaker", region_name=region)
+        sm = boto3.client("sagemaker", region_name=region, config=BOTO_CONFIG)
         params = {
             "TargetResources": [SAGEMAKER_TARGET_RESOURCES[selected_target_resource]],
             "InstanceType": f"ml.{itype}",
@@ -335,10 +366,62 @@ def scan_sagemaker_region(region, itype, count, duration):
         log_msg(f"scan_sagemaker error: {e}", region, itype)
         return [{"Region": region, "Error": str(e)}]
 
+# ----------------- Longest Duration -----------------
+def find_longest_duration(scan_fn, region, itype, count):
+    """Longest duration with an offering: try the longest first, then binary-search the
+    sorted durations (~6 calls instead of 38). Assumes shorter durations are available
+    whenever a longer one is."""
+    calls = 0
+    def offerings(days):
+        nonlocal calls
+        for attempt in range(3):  # throttled calls would otherwise look like "no capacity"
+            calls += 1
+            rows = scan_fn(region, itype, count, days)
+            if not (rows and "Error" in rows[0] and ("RequestLimitExceeded" in rows[0]["Error"] or "Throttling" in rows[0]["Error"])):
+                break
+            time.sleep(2 * (attempt + 1))
+        return [] if rows and "Error" in rows[0] else rows
+    best, rows = None, offerings(VALID_DURATIONS[-1])
+    if rows:
+        best, best_rows = VALID_DURATIONS[-1], rows
+    else:
+        best_rows, lo, hi = [], 0, len(VALID_DURATIONS) - 2
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            rows = offerings(VALID_DURATIONS[mid])
+            if rows:
+                best, best_rows, lo = VALID_DURATIONS[mid], rows, mid + 1
+            else:
+                hi = mid - 1
+    return {"Region": region, "Region Name": REGION_LABEL.get(region, ""), "Instance Type": itype,
+            "Longest Duration (days)": best, "API calls": calls, "rows": best_rows}
+
+def run_longest(scan_fn, regions, instance_types):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futures = [ex.submit(find_longest_duration, scan_fn, r, it, instance_count) for r in regions for it in instance_types]
+        results = [f.result() for f in futures]
+    summary = pd.DataFrame([{k: v for k, v in r.items() if k != "rows"} for r in results])
+    summary = summary.sort_values("Longest Duration (days)", ascending=False, na_position="last")
+    if summary["Longest Duration (days)"].notna().any():
+        st.success("✅ Longest durations found!")
+    else:
+        st.info("ℹ️ No capacity at any duration in the selected region(s).")
+    st.dataframe(summary, width='stretch', hide_index=True)
+    for r in results:
+        if r["rows"]:
+            with st.expander(f"{r['Instance Type']} · {r['Region']} · {r['Longest Duration (days)']} days"):
+                st.dataframe(process_results(r["rows"], RESULT_COLS)[0], width='stretch', column_config=DATE_COL_CONFIG)
+
 # ----------------- Run Scans -----------------
-col1, col2, col3 = st.columns([1, 1, 4])
-with col1: do_capacity = st.button("Find EC2 Capacity Block")
-with col2: do_sagemaker = st.button("Find SageMaker Training Plan")
+col1, col2, col3, col4 = st.columns([1.2, 1, 1, 3])
+col1.markdown("**EC2 Capacity Block**")
+with col2: do_capacity = st.button("Find offerings", key="ec2_find")
+with col3: do_capacity_longest = st.button("Find longest duration", key="ec2_longest")
+col1, col2, col3, col4 = st.columns([1.2, 1, 1, 3])
+col1.markdown("**SageMaker Training Plan**")
+with col2: do_sagemaker = st.button("Find offerings", key="sm_find")
+with col3: do_sagemaker_longest = st.button("Find longest duration", key="sm_longest")
+st.caption("**Find offerings** uses the sidebar duration. **Find longest duration** ignores it.")
 
 def run_parallel(scan_fn, regions, instance_types, *args):
     results = []
@@ -355,14 +438,7 @@ if do_capacity:
         results = run_parallel(scan_region, scan_regions, selected_instance_types, instance_count, duration_days)
         success, errors = process_results(results, RESULT_COLS)
         if success.empty:
-            st.info("ℹ️ No capacity found. Retrying with reduced params...")
-            reduced = run_parallel(scan_region, AWS_REGIONS, selected_instance_types, max(1,instance_count//2), max(1,duration_days//2))
-            fallback, _ = process_results(reduced, RESULT_COLS)
-            if not fallback.empty:
-                st.success("✅ Found alternatives with reduced parameters!")
-                st.dataframe(fallback, width='stretch', column_config=DATE_COL_CONFIG)
-            else:
-                st.warning("⚠️ No offerings found even with reduced parameters.")
+            st.info("ℹ️ No capacity found for this duration. Try **Find longest duration**.")
         else:
             st.success("✅ Capacity blocks found!")
             st.dataframe(success, width='stretch', column_config=DATE_COL_CONFIG)
@@ -384,3 +460,8 @@ if do_sagemaker:
         if not errors.empty:
             st.warning("⚠️ Some regions returned errors:")
             st.dataframe(errors, width='stretch')
+
+if do_capacity_longest or do_sagemaker_longest:
+    scan_regions = AWS_REGIONS if "All Regions" in selected_regions else selected_regions
+    with st.spinner(f"Finding longest duration in {len(scan_regions)} region(s)..."):
+        run_longest(scan_region if do_capacity_longest else scan_sagemaker_region, scan_regions, selected_instance_types)
