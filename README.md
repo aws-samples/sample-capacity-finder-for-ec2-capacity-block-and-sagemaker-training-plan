@@ -16,15 +16,89 @@
 
 ## Very Quick Start
 
-This is a single-file Streamlit app. Run it directly with:
 ```bash
-uvx --python 3.13 --with boto3==1.43.36 --with pandas==2.3.2 --with numpy==2.3.5 --with pyarrow==21.0.0 --from streamlit==1.54.0 streamlit run https://raw.githubusercontent.com/aws-samples/sample-capacity-finder-for-ec2-capacity-block-and-sagemaker-training-plan/main/app.py
+git clone https://github.com/aws-samples/sample-capacity-finder-for-ec2-capacity-block-and-sagemaker-training-plan.git
+cd sample-capacity-finder-for-ec2-capacity-block-and-sagemaker-training-plan
+uv run --python 3.13 --with-requirements requirements.txt streamlit run app.py
 ```
 
 Prerequisites:
-- [`uv`](https://docs.astral.sh/uv/getting-started/installation/) installed (provides the `uvx` command)
-- AWS credentials configured (e.g. `aws configure`, or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` env vars)
-- AWS IAM permissions: `ec2:DescribeCapacityBlockOfferings`, `ec2:DescribeAvailabilityZones`, `sagemaker:SearchTrainingPlanOfferings`
+- [`uv`](https://docs.astral.sh/uv/getting-started/installation/) installed
+- AWS credentials configured (e.g. `aws configure`, an `AWS_PROFILE`, or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` env vars)
+- AWS IAM permissions: `ec2:DescribeCapacityBlockOfferings`, `ec2:DescribeAvailabilityZones`, `sagemaker:SearchTrainingPlanOfferings`, `sts:GetCallerIdentity`
+
+## Features
+
+- **Find offerings**: EC2 Capacity Blocks or SageMaker Training Plans for the duration chosen in the sidebar.
+- **Find longest duration**: the longest block you can reserve in each selected region and instance type. Asks for 182 days first, then binary-searches the valid durations (about 6 API calls per region). Results stay in the selected regions.
+- **Search window**: the sidebar shows the latest start and end dates AWS allows for *your* account. Searches outside that window are rejected by the EC2 API.
+
+## MCP server (use from Kiro, Claude, or any MCP client)
+
+`mcp_server.py` lets a chat assistant answer questions like *"longest p5.48xlarge block in Tokyo starting 2027-01-01, EC2 and SageMaker"*. It runs locally over stdio, uses your AWS credentials, and only makes read-only describe/search calls (it never purchases).
+
+| Tool | What it does |
+|---|---|
+| `list_supported` | Supported regions, instance types and durations |
+| `find_longest_duration` | Longest reservable block for one region + instance type (`source`: `ec2` or `sagemaker`) |
+| `find_capacity_blocks` | EC2 Capacity Block offerings for an exact duration |
+| `find_training_plans` | SageMaker Training Plan offerings for an exact duration |
+
+Regions accept codes or city names (`ap-northeast-1` or `Tokyo`).
+
+### 1. Clone and note the absolute path
+
+```bash
+git clone https://github.com/aws-samples/sample-capacity-finder-for-ec2-capacity-block-and-sagemaker-training-plan.git
+cd sample-capacity-finder-for-ec2-capacity-block-and-sagemaker-training-plan
+pwd   # use this path below as <REPO_PATH>
+```
+
+### 2. Check it starts
+
+```bash
+uv run --python 3.13 --with mcp --with "boto3>=1.43.36" python -c "import sys; sys.path.insert(0, '.'); import mcp_server; print('ok')"
+```
+
+### 3. Add it to your MCP client
+
+The server entry is the same for every client. Replace `<REPO_PATH>`, and set `AWS_PROFILE` to the profile you want (or remove `env` to use your default credentials):
+
+```json
+{
+  "mcpServers": {
+    "capacity-finder": {
+      "command": "uv",
+      "args": ["run", "--python", "3.13", "--with", "mcp", "--with", "boto3>=1.43.36",
+               "python", "<REPO_PATH>/mcp_server.py"],
+      "env": { "AWS_PROFILE": "default" }
+    }
+  }
+}
+```
+
+| Client | Where the config goes |
+|---|---|
+| Kiro | `~/.kiro/settings/mcp.json` (all workspaces) or `.kiro/settings/mcp.json` (one workspace) |
+| Claude Desktop | macOS `~/Library/Application Support/Claude/claude_desktop_config.json`, Windows `%APPDATA%\Claude\claude_desktop_config.json` |
+| Claude Code | `claude mcp add capacity-finder -e AWS_PROFILE=default -- uv run --python 3.13 --with mcp --with "boto3>=1.43.36" python <REPO_PATH>/mcp_server.py` |
+
+If the client can't find `uv`, use its full path (`which uv`) as `command`.
+
+### 4. Restart the client and ask
+
+> Longest p5.48xlarge block in Tokyo starting 2027-01-01, EC2 and SageMaker
+
+The server loads the code once at startup, so restart (or reload the MCP server) after `git pull`.
+
+### Troubleshooting
+
+| Error | Meaning |
+|---|---|
+| `Unknown parameter in input: "AllAvailabilityZones"` | Old boto3. Keep `boto3>=1.43.36` in the args |
+| `The start date is not valid … must be before …` | Outside your account's Capacity Block search window (shown in the app sidebar) |
+| `CapacityBlockDescribeLimitExceeded` | Your account isn't enabled for Capacity Blocks for that instance type. Ask AWS Support / your account team |
+| `RequestLimitExceeded` / `ThrottlingException` | API throttling. The tools retry; narrow the regions if it persists |
 
 ## Quick Start
 
